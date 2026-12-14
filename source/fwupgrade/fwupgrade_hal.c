@@ -45,6 +45,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <errno.h>
+#include <fcntl.h>
 #include "cJSON.h"
 #include <unistd.h>
 #define CMD_BUF 512
@@ -634,6 +635,56 @@ INT fwupgrade_hal_reboot_ready(ULONG *pValue)
     return RETURN_OK;
 }
 
+/* Persist the confirmation marker before changing the boot selection.
+ * /nvram must be shared by both firmware slots.
+ */
+static INT persist_firmware_upgrade_reason(void)
+{
+    const char *path = "/nvram/firmware_state";
+    int dir_fd = open("/nvram", O_RDONLY | O_DIRECTORY);
+    int fd;
+    FILE *fp;
+    int failed;
+
+    if (dir_fd < 0) {
+        perror("open /nvram");
+        return RETURN_ERR;
+    }
+
+    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        perror("open firmware_state");
+        close(dir_fd);
+        return RETURN_ERR;
+    }
+
+    fp = fdopen(fd, "w");
+    if (!fp) {
+        perror("fdopen firmware_state");
+        close(fd);
+        close(dir_fd);
+        return RETURN_ERR;
+    }
+
+    failed = fputs("last_reboot_reason: firmware_upgrade\n", fp) == EOF || fflush(fp) == EOF || fsync(fd) != 0;
+
+    if (failed)
+        perror("write firmware_state");
+
+    if (fclose(fp) == EOF) {
+        perror("close firmware_state");
+        failed = 1;
+    }
+
+    if (!failed && fsync(dir_fd) != 0) {
+        perror("sync /nvram");
+        failed = 1;
+    }
+
+    close(dir_fd);
+    return failed ? RETURN_ERR : RETURN_OK;
+}
+
 /* fwupgrade_hal_reboot_now */
 /*
 Description:  Http Download Reboot Now
@@ -796,6 +847,7 @@ INT fwupgrade_hal_download_reboot_now()
         fprintf(stderr, "bl2 and fip 2 are ready\n");
         fprintf(stderr, "target boot and root are written\n");
 
+
         write_image_to_device("/mnt/bootpart/bl2_b.img", "/dev/mmcblk0p1", bs_512);
         write_image_to_device("/mnt/bootpart/bl2.img", "/dev/mmcblk0p5", bs_512);
         write_image_to_device("/mnt/bootpart/fip_b.img", "/dev/mmcblk0p2", bs_512);
@@ -804,6 +856,14 @@ INT fwupgrade_hal_download_reboot_now()
 	fprintf(stderr,"value of the xconf flag is %d\n", g_xconf_flag);
 	cleanup_mount(MOUNT_POINT_1);
 	umount(MOUNT_POINT_1);
+
+        if (persist_firmware_upgrade_reason() != RETURN_OK) {
+            fprintf(stderr, "Firmware confirmation marker failed; aborting boot partition switch\n");
+                    cleanup_mount(MOUNT_POINT_1);
+            return RETURN_ERR;
+        }
+        fprintf(stderr, "FW_CONFIRM: /nvram/firmware_state set to firmware_upgrade\n");
+
 	sync();
 	sleep(3);
 	fprintf(stderr,"All done. Rebooting...\n");
